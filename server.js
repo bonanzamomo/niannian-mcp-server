@@ -10,10 +10,10 @@ app.use(express.json());
 let calendar;
 try {
   // 方式1：从环境变量读取
-  //const serviceAccount = JSON.parse(process.env.GOOGLE_SERVICE_ACCOUNT || '{}');
+  const serviceAccount = JSON.parse(process.env.GOOGLE_SERVICE_ACCOUNT || '{}');
   
   // 方式2：从文件读取（备选）
-  const serviceAccount = require('./service-account.json');
+  //const serviceAccount = require('./service-account.json');
   
   const auth = new google.auth.GoogleAuth({
     credentials: serviceAccount,
