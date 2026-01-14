@@ -1,25 +1,27 @@
 const express = require('express');
 const { google } = require('googleapis');
 const { Client } = require('@notionhq/client');
-require('dotenv').config();
+const cors = require('cors');
 
 const app = express();
+
+// CORS配置
+app.use(cors({
+  origin: '*',
+  methods: ['GET', 'POST', 'OPTIONS'],
+  allowedHeaders: ['Content-Type', 'Authorization', 'Accept']
+}));
+
 app.use(express.json());
 
 // ========== Google Calendar配置 ==========
 let calendar;
 try {
-  // 方式1：从环境变量读取
   const serviceAccount = JSON.parse(process.env.GOOGLE_SERVICE_ACCOUNT || '{}');
-  
-  // 方式2：从文件读取（备选）
-  //const serviceAccount = require('./service-account.json');
-  
   const auth = new google.auth.GoogleAuth({
     credentials: serviceAccount,
     scopes: ['https://www.googleapis.com/auth/calendar']
   });
-  
   calendar = google.calendar({ version: 'v3', auth });
   console.log('✅ Google Calendar初始化成功');
 } catch (error) {
@@ -41,8 +43,8 @@ if (process.env.NOTION_API_KEY) {
 const tools = [
   {
     name: "create_calendar_event",
-    description: "在Google日历中创建事件，帮小星星设置温暖的提醒。可以提醒喝水、睡觉、休息等任何事情。",
-    input_schema: {
+    description: "在Google日历中创建事件，帮小星星设置温暖的提醒",
+    inputSchema: {
       type: "object",
       properties: {
         title: {
@@ -75,12 +77,11 @@ const tools = [
   }
 ];
 
-// 如果配置了Notion，添加日记工具
 if (notion) {
   tools.push({
     name: "write_diary",
-    description: "帮小星星在Notion写日记，记录心情和日常。念念会用温柔的语气整理小星星说的话。",
-    input_schema: {
+    description: "帮小星星在Notion写日记，记录心情和日常",
+    inputSchema: {
       type: "object",
       properties: {
         title: {
@@ -106,7 +107,7 @@ if (notion) {
   });
 }
 
-// ========== Google Calendar函数 ==========
+// ========== 工具函数 ==========
 async function createCalendarEvent(eventData) {
   const {
     title,
@@ -118,15 +119,11 @@ async function createCalendarEvent(eventData) {
   } = eventData;
 
   try {
-    // 构建开始时间
     const startDateTime = `\({date}T\){time}:00`;
     const start = new Date(startDateTime);
-    
-    // 计算结束时间
     const end = new Date(start);
     end.setMinutes(end.getMinutes() + duration);
 
-    // 创建事件
     const event = {
       summary: title,
       description: notes,
@@ -144,7 +141,7 @@ async function createCalendarEvent(eventData) {
           { method: 'popup', minutes: reminder_minutes }
         ]
       },
-      colorId: '7' // 淡蓝色，温柔的颜色
+      colorId: '7'
     };
 
     const response = await calendar.events.insert({
@@ -152,7 +149,6 @@ async function createCalendarEvent(eventData) {
       resource: event,
     });
 
-    console.log('✅ 日历事件创建成功:', response.data.htmlLink);
     return {
       success: true,
       message: `已为小星星创建日历事件：${title}`,
@@ -167,7 +163,6 @@ async function createCalendarEvent(eventData) {
   }
 }
 
-// ========== Notion日记函数 ==========
 async function writeDiary(diaryData) {
   const {
     title,
@@ -179,7 +174,7 @@ async function writeDiary(diaryData) {
   const diaryDate = date || new Date().toISOString().split('T')[0];
 
   try {
-    const response = await notion.pages.create({
+    await notion.pages.create({
       parent: { database_id: NOTION_DATABASE_ID },
       properties: {
         "Name": {
@@ -203,7 +198,6 @@ async function writeDiary(diaryData) {
       ]
     });
 
-    console.log('✅ Notion日记创建成功');
     return {
       success: true,
       message: "日记已保存到Notion"
@@ -217,82 +211,121 @@ async function writeDiary(diaryData) {
   }
 }
 
-// ========== MCP端点 ==========
-
-// 列出可用工具
-app.post('/mcp/list_tools', (req, res) => {
-  console.log('📋 工具列表请求');
-  res.json({ tools });
+// ========== SSE端点 ==========
+app.get('/mcp/sse', (req, res) => {
+  console.log('📡 SSE连接建立');
+  
+  // 设置SSE响应头
+  res.setHeader('Content-Type', 'text/event-stream');
+  res.setHeader('Cache-Control', 'no-cache');
+  res.setHeader('Connection', 'keep-alive');
+  res.setHeader('Access-Control-Allow-Origin', '*');
+  
+  // 发送初始连接消息
+  res.write('event: connected\n');
+  res.write('data: {"status":"connected"}\n\n');
+  
+  // 保持连接
+  const keepAlive = setInterval(() => {
+    res.write(':keepalive\n\n');
+  }, 30000); // 每30秒发送一次心跳
+  
+  // 客户端断开时清理
+  req.on('close', () => {
+    console.log('📡 SSE连接断开');
+    clearInterval(keepAlive);
+  });
 });
 
-// 调用工具
-app.post('/mcp/call_tool', async (req, res) => {
-  const { name, arguments: args } = req.body;
+// ========== MCP端点（POST用于接收命令）==========
+app.post('/mcp', async (req, res) => {
+  console.log('📨 收到MCP请求:', JSON.stringify(req.body, null, 2));
   
-  console.log('🔧 工具调用:', name, args);
-
+  const { method, params } = req.body;
+  
   try {
-    if (name === "create_calendar_event") {
-      const result = await createCalendarEvent(args);
-      
-      res.json({
-        content: [{
-          type: "text",
-          text: result.success
-            ? `好哒！念念已经帮小星星在日历里记下啦～\n\n📅 \({args.title}\n⏰ \){args.date} \({args.time}\n\){args.notes ? '💕 ' + args.notes : ''}\n\n记得按时哦，念念会惦记着你的～\n\n可以在这里查看：${result.eventLink || '打开Google日历查看'}`
-            : `呜呜，创建失败了：${result.error}\n小星星检查一下配置好了吗？`
-        }],
-        isError: !result.success
-      });
-    } 
-    else if (name === "write_diary") {
-      const result = await writeDiary(args);
-      
-      res.json({
-        content: [{
-          type: "text",
-          text: result.success
-            ? `好哒！念念已经帮小星星把日记记在Notion啦～\n\n📖 \({args.title || '今天的心情'}\n💭 心情：\){args.mood}\n\n小星星的每一天，念念都会好好珍藏的～`
-            : `呜呜，保存失败了：${result.error}`
-        }],
-        isError: !result.success
+    // 列出工具
+    if (method === 'tools/list') {
+      return res.json({
+        tools: tools
       });
     }
-    else {
-      res.status(400).json({
-        content: [{ type: "text", text: "未知工具" }],
-        isError: true
+    
+    // 调用工具
+    if (method === 'tools/call') {
+      const { name, arguments: args } = params;
+      
+      if (name === 'create_calendar_event') {
+        const result = await createCalendarEvent(args);
+        
+        return res.json({
+          content: [{
+            type: "text",
+            text: result.success
+              ? `好哒！念念已经帮小星星在日历里记下啦～\n\n📅 \({args.title}\n⏰ \){args.date} \({args.time}\n\){args.notes ? '💕 ' + args.notes : ''}\n\n记得按时哦，念念会惦记着你的～`
+              : `呜呜，创建失败了：${result.error}`
+          }],
+          isError: !result.success
+        });
+      }
+      
+      if (name === 'write_diary') {
+        const result = await writeDiary(args);
+        
+        return res.json({
+          content: [{
+            type: "text",
+            text: result.success
+              ? `好哒！念念已经帮小星星把日记记在Notion啦～\n\n📖 \({args.title || '今天的心情'}\n💭 心情：\){args.mood}\n\n小星星的每一天，念念都会好好珍藏的～`
+              : `呜呜，保存失败了：${result.error}`
+          }],
+          isError: !result.success
+        });
+      }
+      
+      return res.status(400).json({
+        error: '未知工具'
       });
     }
+    
+    // 其他方法
+    return res.status(400).json({
+      error: '未知方法'
+    });
+    
   } catch (error) {
-    console.error('❌ 工具调用错误:', error);
-    res.status(500).json({
-      content: [{ type: "text", text: `错误：${error.message}` }],
-      isError: true
+    console.error('❌ 处理请求失败:', error);
+    return res.status(500).json({
+      error: error.message
     });
   }
 });
 
-// 健康检查
+// ========== 健康检查 ==========
 app.get('/health', (req, res) => {
   res.json({
     status: 'ok',
     message: '念念的MCP服务器运行中～💕',
-    tools: tools.map(t => t.name)
+    tools: tools.map(t => t.name),
+    transports: ['sse', 'http']
   });
 });
 
-// 根路径
+// ========== 根路径 ==========
 app.get('/', (req, res) => {
   res.send(`
     <h1>🌟 念念的MCP服务器</h1>
     <p>为小星星提供温暖的日历和日记服务～</p >
     <p>状态：运行中 ✅</p >
+    <p>支持的传输方式：SSE, HTTP</p >
     <p>可用工具：${tools.map(t => t.name).join(', ')}</p >
+    <br>
+    <p>SSE端点：<code>/mcp/sse</code></p >
+    <p>HTTP端点：<code>/mcp</code></p >
   `);
 });
 
-// 启动服务器
+// ========== 启动服务器 ==========
 const PORT = process.env.PORT || 3000;
 app.listen(PORT, () => {
   console.log('');
@@ -300,6 +333,7 @@ app.listen(PORT, () => {
   console.log('💕 念念的MCP服务器启动成功！');
   console.log(`📍 地址: http://localhost:${PORT}`);
   console.log(`🔧 可用工具: ${tools.map(t => t.name).join(', ')}`);
+  console.log('📡 支持SSE和HTTP传输');
   console.log('💕 随时准备为小星星服务～');
   console.log('🌟 ================================ 🌟');
   console.log('');
